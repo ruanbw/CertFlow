@@ -1,0 +1,88 @@
+import { Router } from "express"
+import {
+  redis,
+  bindingKey,
+  certKey,
+  BINDINGS_INDEX,
+} from "../redis.js"
+import { normalizeDomain, isValidDomain } from "../lib/domain.js"
+import { verifyDomainPointsToUs } from "../lib/dns.js"
+import { warmCertificate } from "../lib/warm.js"
+
+const router = Router()
+
+// 绑定域名
+// POST /domains  body: { domain, tenantId }
+router.post("/", async (req, res) => {
+  const domain = normalizeDomain(req.body?.domain)
+  const tenantId = req.body?.tenantId
+
+  if (!domain || !isValidDomain(domain)) {
+    return res.status(400).json({ error: "invalid domain" })
+  }
+  if (!tenantId) {
+    return res.status(400).json({ error: "tenantId required" })
+  }
+
+  // 是否已被其他租户绑定
+  const existing = await redis.hgetall(bindingKey(domain))
+  if (existing?.tenantId && existing.tenantId !== String(tenantId) && existing.status === "active") {
+    return res.status(409).json({ error: "domain already bound by another tenant" })
+  }
+
+  // DNS 归属校验
+  const dnsCheck = await verifyDomainPointsToUs(domain)
+  if (!dnsCheck.ok) {
+    return res.status(422).json({ error: "dns verification failed", reason: dnsCheck.reason })
+  }
+
+  await redis.hset(bindingKey(domain), {
+    domain,
+    tenantId: String(tenantId),
+    status: "active",
+    createdAt: new Date().toISOString(),
+  })
+  await redis.sadd(BINDINGS_INDEX, domain)
+
+  // 触发预签发（异步 best-effort）
+  warmCertificate(domain).then((r) =>
+    console.log(`[warm] ${domain}:`, JSON.stringify(r))
+  )
+
+  return res.status(201).json({ domain, tenantId, status: "active" })
+})
+
+// 列出全部绑定
+router.get("/", async (_req, res) => {
+  const domains = await redis.smembers(BINDINGS_INDEX)
+  const pipeline = redis.pipeline()
+  domains.forEach((d) => pipeline.hgetall(bindingKey(d)))
+  const results = await pipeline.exec()
+  res.json(results.map(([, v]) => v).filter((v) => v && v.domain))
+})
+
+// 查询单个
+router.get("/:domain", async (req, res) => {
+  const domain = normalizeDomain(req.params.domain)
+  const data = await redis.hgetall(bindingKey(domain))
+  if (!data?.domain) return res.status(404).json({ error: "not found" })
+  res.json(data)
+})
+
+// 解绑域名：删绑定 + 删证书（事务化清理）
+// DELETE /domains/:domain
+router.delete("/:domain", async (req, res) => {
+  const domain = normalizeDomain(req.params.domain)
+  if (!domain) return res.status(400).json({ error: "invalid domain" })
+
+  const pipeline = redis.multi()
+  pipeline.del(bindingKey(domain)) // 删业务绑定
+  pipeline.srem(BINDINGS_INDEX, domain) // 删索引
+  pipeline.del(certKey(domain)) // 删 auto-ssl 证书
+  await pipeline.exec()
+
+  console.log(`[unbind] ${domain} removed (binding + cert)`)
+  res.json({ domain, status: "deleted" })
+})
+
+export default router

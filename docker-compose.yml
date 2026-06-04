@@ -1,0 +1,61 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  domain-service:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./domain-service:/app
+    command: ["sh", "-c", "npm install && node src/index.js"]
+    environment:
+      - PORT=3000
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - AUTOSSL_PREFIX=autossl
+      - OPENRESTY_HOST=openresty
+      - OPENRESTY_HTTPS_PORT=443
+      - DNS_CHECK_ENABLED=false
+      - EXPECTED_CNAME=proxy.yoursaas.com
+      - EXPECTED_IPS=
+    ports:
+      - "3000:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  openresty:
+    build: ./openresty
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./openresty/certs:/etc/openresty/certs:ro
+    depends_on:
+      - redis
+      - domain-service
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - HTTP_PROXY=http://host.docker.internal:7890
+      - HTTPS_PROXY=http://host.docker.internal:7890
+      - http_proxy=http://host.docker.internal:7890
+      - https_proxy=http://host.docker.internal:7890
+      - NO_PROXY=localhost,127.0.0.1,redis,domain-service,host.docker.internal
+      - no_proxy=localhost,127.0.0.1,redis,domain-service,host.docker.internal
+
+volumes:
+  redis-data:
