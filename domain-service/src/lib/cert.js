@@ -19,7 +19,7 @@ export async function getCertInfo(domain) {
   try {
     const parsed = JSON.parse(raw)
     // lua-resty-auto-ssl stores { cert, key, chain } as JSON
-    certPem = parsed.cert || parsed.certificate || (typeof parsed === "string" ? parsed : null)
+    certPem = parsed.cert || parsed.certificate || null
   } catch {
     // raw might be the PEM directly (varies by adapter version)
     certPem = typeof raw === "string" && raw.includes("BEGIN CERTIFICATE") ? raw : null
@@ -29,14 +29,19 @@ export async function getCertInfo(domain) {
 
   try {
     const x509 = new crypto.X509Certificate(certPem)
-    const now = new Date()
-    const notAfter = new Date(x509.validTo)
+    const now = Date.now()
+    const notAfter = Date.parse(x509.validTo)
+    const notBefore = Date.parse(x509.validFrom)
 
-    if (notAfter < now) {
+    if (isNaN(notAfter) || isNaN(notBefore)) {
+      return { status: CERT_STATUS.ERROR, error: "invalid cert dates" }
+    }
+
+    if (notAfter <= now) {
       return {
         status: CERT_STATUS.EXPIRED,
-        notBefore: x509.validFrom,
-        notAfter: x509.validTo,
+        notBefore: new Date(notBefore).toISOString(),
+        notAfter: new Date(notAfter).toISOString(),
         daysRemaining: 0,
       }
     }
@@ -44,8 +49,8 @@ export async function getCertInfo(domain) {
     const daysRemaining = Math.max(0, Math.floor((notAfter - now) / 86400000))
     return {
       status: CERT_STATUS.ISSUED,
-      notBefore: x509.validFrom,
-      notAfter: x509.validTo,
+      notBefore: new Date(notBefore).toISOString(),
+      notAfter: new Date(notAfter).toISOString(),
       daysRemaining,
     }
   } catch (e) {
