@@ -8,7 +8,7 @@ import {
 import { normalizeDomain, isValidDomain } from "../lib/domain.js"
 import { verifyDomainPointsToUs } from "../lib/dns.js"
 import { warmCertificate } from "../lib/warm.js"
-import { getCertInfo } from "../lib/cert.js"
+import { getCertInfo, parseCertData } from "../lib/cert.js"
 
 const router = Router()
 
@@ -54,37 +54,46 @@ router.post("/", async (req, res) => {
 })
 
 // 列出全部绑定（含证书状态）
-router.get("/", async (_req, res) => {
-  const domains = await redis.smembers(BINDINGS_INDEX)
-  if (!domains.length) return res.json([])
+router.get("/", async (_req, res, next) => {
+  try {
+    const domains = await redis.smembers(BINDINGS_INDEX)
+    if (!domains.length) return res.json([])
 
-  const pipeline = redis.pipeline()
-  domains.forEach((d) => pipeline.hgetall(bindingKey(d)))
-  const results = await pipeline.exec()
-  const bindings = results.map(([, v]) => v).filter((v) => v && v.domain)
+    const pipeline = redis.pipeline()
+    domains.forEach((d) => pipeline.hgetall(bindingKey(d)))
+    const results = await pipeline.exec()
+    const bindings = results.map(([, v]) => v).filter((v) => v && v.domain)
+    if (!bindings.length) return res.json([])
 
-  // Resolve cert status for each domain in parallel
-  const enriched = await Promise.all(
-    bindings.map(async (b) => {
-      const cert = await getCertInfo(b.domain)
-      return {
-        ...b,
-        cert: cert || { status: "pending" },
-      }
+    // Batch all cert lookups in a single pipeline
+    const certPipeline = redis.pipeline()
+    bindings.forEach((b) => certPipeline.get(certKey(b.domain)))
+    const certResults = await certPipeline.exec()
+
+    const enriched = bindings.map((b, i) => {
+      const [err, raw] = certResults[i] || []
+      const cert = err ? { status: "error", error: err.message } : parseCertData(raw)
+      return { ...b, cert: cert || { status: "pending" } }
     })
-  )
 
-  res.json(enriched)
+    res.json(enriched)
+  } catch (e) {
+    next(e)
+  }
 })
 
 // 查询单个（含证书状态）
-router.get("/:domain", async (req, res) => {
-  const domain = normalizeDomain(req.params.domain)
-  const data = await redis.hgetall(bindingKey(domain))
-  if (!data?.domain) return res.status(404).json({ error: "not found" })
+router.get("/:domain", async (req, res, next) => {
+  try {
+    const domain = normalizeDomain(req.params.domain)
+    const data = await redis.hgetall(bindingKey(domain))
+    if (!data?.domain) return res.status(404).json({ error: "not found" })
 
-  const cert = await getCertInfo(domain)
-  res.json({ ...data, cert: cert || { status: "pending" } })
+    const cert = await getCertInfo(domain)
+    res.json({ ...data, cert: cert || { status: "pending" } })
+  } catch (e) {
+    next(e)
+  }
 })
 
 // 解绑域名：删绑定 + 删证书（事务化清理）

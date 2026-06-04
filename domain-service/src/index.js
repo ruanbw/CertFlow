@@ -22,5 +22,11 @@ app.use("/domains", domainsRouter)
 // 内部接口：供 auto-ssl 回调校验
 app.use("/internal", internalRouter)
 
+// 全局错误处理：防止 async 路由抛错时挂起请求
+app.use((err, _req, res, _next) => {
+  console.error("[error]", err)
+  res.status(500).json({ error: "internal error", message: err.message })
+})
+
 const port = Number(process.env.PORT || 3000)
 app.listen(port, () => console.log(`[domain-service] listening on :${port}`))

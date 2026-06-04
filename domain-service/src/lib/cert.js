@@ -9,10 +9,9 @@ export const CERT_STATUS = {
   ERROR: "error",       // data present but unparseable
 }
 
-// Fetch cert PEM from Redis (auto-ssl key), parse expiry, return status blob.
-// Returns null when no cert data exists (pending state).
-export async function getCertInfo(domain) {
-  const raw = await redis.get(certKey(domain))
+// Parse raw cert data from Redis (JSON with PEM fields, or raw PEM).
+// Returns null when no data provided. Never throws.
+export function parseCertData(raw) {
   if (!raw) return null
 
   let certPem
@@ -56,4 +55,11 @@ export async function getCertInfo(domain) {
   } catch (e) {
     return { status: CERT_STATUS.ERROR, error: e.message }
   }
+}
+
+// Fetch cert PEM from Redis (auto-ssl key), parse expiry, return status blob.
+// Returns null when no cert data exists (pending state).
+export async function getCertInfo(domain) {
+  const raw = await redis.get(certKey(domain))
+  return parseCertData(raw)
 }
